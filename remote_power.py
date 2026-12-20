@@ -309,8 +309,8 @@ try {
   Write-Output 'FAST_STARTUP_OFF'
 } catch { Write-Output "FAST_STARTUP_FAIL|$($_.Exception.Message)" }
 foreach ($a in Get-NetAdapter -Physical | Where-Object { $_.PhysicalMediaType -eq '802.3' }) {
-  Set-NetAdapterPowerManagement -Name $a.Name -WakeOnMagicPacket Enabled -ErrorAction SilentlyContinue
-  Set-NetAdapterPowerManagement -Name $a.Name -WakeOnPattern Disabled -ErrorAction SilentlyContinue
+  Set-NetAdapterPowerManagement -Name $a.Name -WakeOnMagicPacket Enabled -NoRestart -ErrorAction SilentlyContinue
+  Set-NetAdapterPowerManagement -Name $a.Name -WakeOnPattern Disabled -NoRestart -ErrorAction SilentlyContinue
   foreach ($k in '*WakeOnMagicPacket', 'S5WakeOnLan', 'EnablePME') {
     if (Get-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword $k -ErrorAction SilentlyContinue) {
       Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword $k -RegistryValue 1 -NoRestart -ErrorAction SilentlyContinue
@@ -325,6 +325,8 @@ exit 0
 
 def windows_prepare_wake(config, config_path):
     """빠른 시작을 끄고 유선 랜카드의 매직 패킷 깨우기를 켠 뒤, 허브에 필요한 mac/pc_url을 설정 파일에 적는다."""
+    # 랜카드 설정 중 네트워크가 잠깐 끊길 수 있으니 주소는 미리 구해 둔다.
+    pc_url = f"http://{lan_ip()}:{config['port']}"
     output = run_powershell(WAKE_SETUP_SCRIPT, capture=True)
     lines = output.splitlines()
     adapters = [line.split("|", 3)[1:] for line in lines if line.startswith("WIRED|")]
@@ -341,7 +343,7 @@ def windows_prepare_wake(config, config_path):
         print(f"  - 유선 랜카드 '{name}' ({mac}): 매직 패킷으로 켜지도록 설정했어요.")
     mac = next((a[0] for a in adapters if a[1] == "Up"), adapters[0][0])
     config["mac"] = mac
-    config["pc_url"] = f"http://{lan_ip()}:{config['port']}"
+    config["pc_url"] = pc_url
     save_config(config_path, config)
     print(f"  - 허브용 정보(mac {mac}, pc_url {config['pc_url']})를 설정 파일에 적어 뒀어요.")
     print("  - 남은 일: 컴퓨터를 재시작하면서 BIOS에 들어가 Wake on LAN을 켜 주세요 (README 2-1의 1번).")
