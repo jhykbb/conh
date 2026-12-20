@@ -30,3 +30,8 @@
 *.exe
 *.out
 *.app
+
+# remote_power.py: 접속 토큰이 들어 있는 설정 파일과 기록 파일
+remote_power.json
+remote_power.log
+__pycache__/
