@@ -79,8 +79,12 @@ def load_config(path):
             config[key] = value
             changed = True
     if changed:
-        path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        save_config(path, config)
     return config
+
+
+def save_config(path, config):
+    Path(path).write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def lan_ip():
@@ -285,12 +289,62 @@ def ps_quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def run_powershell(script):
+def run_powershell(script, capture=False):
     # 따옴표 문제를 피하려고 스크립트를 인코딩해서 넘긴다.
+    script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded])
+    result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], capture_output=capture)
     if result.returncode != 0:
+        if capture:
+            print(result.stderr.decode("utf-8", "replace"))
         fail("PowerShell 명령이 실패했어요. 위의 오류 메시지를 확인해 주세요.")
+    return result.stdout.decode("utf-8", "replace") if capture else None
+
+
+# 켜기(WoL)에 필요한 Windows 설정. 랜카드마다 지원하는 항목이 달라서, 실패해도 멈추지 않고 넘어간다.
+# 랜카드 설정은 재부팅(BIOS 설정하러 들어갈 때)부터 적용되도록 네트워크를 끊지 않는다(-NoRestart).
+WAKE_SETUP_SCRIPT = r"""
+try {
+  Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled -Value 0 -Type DWord -ErrorAction Stop
+  Write-Output 'FAST_STARTUP_OFF'
+} catch { Write-Output "FAST_STARTUP_FAIL|$($_.Exception.Message)" }
+foreach ($a in Get-NetAdapter -Physical | Where-Object { $_.PhysicalMediaType -eq '802.3' }) {
+  Set-NetAdapterPowerManagement -Name $a.Name -WakeOnMagicPacket Enabled -ErrorAction SilentlyContinue
+  Set-NetAdapterPowerManagement -Name $a.Name -WakeOnPattern Disabled -ErrorAction SilentlyContinue
+  foreach ($k in '*WakeOnMagicPacket', 'S5WakeOnLan', 'EnablePME') {
+    if (Get-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword $k -ErrorAction SilentlyContinue) {
+      Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword $k -RegistryValue 1 -NoRestart -ErrorAction SilentlyContinue
+    }
+  }
+  & powercfg /deviceenablewake $a.InterfaceDescription 2>&1 | Out-Null
+  Write-Output ('WIRED|{0}|{1}|{2}' -f $a.MacAddress, $a.Status, $a.InterfaceDescription)
+}
+exit 0
+"""
+
+
+def windows_prepare_wake(config, config_path):
+    """빠른 시작을 끄고 유선 랜카드의 매직 패킷 깨우기를 켠 뒤, 허브에 필요한 mac/pc_url을 설정 파일에 적는다."""
+    output = run_powershell(WAKE_SETUP_SCRIPT, capture=True)
+    lines = output.splitlines()
+    adapters = [line.split("|", 3)[1:] for line in lines if line.startswith("WIRED|")]
+    print("켜기(Wake-on-LAN) 준비:")
+    if "FAST_STARTUP_OFF" in lines:
+        print("  - 빠른 시작을 껐어요.")
+    else:
+        failure = next((line for line in lines if line.startswith("FAST_STARTUP_FAIL|")), "|")
+        print(f"  - 빠른 시작을 끄지 못했어요: {failure.split('|', 1)[1]} (README 2-1의 3번을 직접 해 주세요)")
+    if not adapters:
+        print("  - 유선 랜카드를 찾지 못했어요. 켜기를 쓰려면 컴퓨터를 랜선으로 공유기에 연결해야 해요.")
+        return
+    for mac, status, name in adapters:
+        print(f"  - 유선 랜카드 '{name}' ({mac}): 매직 패킷으로 켜지도록 설정했어요.")
+    mac = next((a[0] for a in adapters if a[1] == "Up"), adapters[0][0])
+    config["mac"] = mac
+    config["pc_url"] = f"http://{lan_ip()}:{config['port']}"
+    save_config(config_path, config)
+    print(f"  - 허브용 정보(mac {mac}, pc_url {config['pc_url']})를 설정 파일에 적어 뒀어요.")
+    print("  - 남은 일: 컴퓨터를 재시작하면서 BIOS에 들어가 Wake on LAN을 켜 주세요 (README 2-1의 1번).")
 
 
 def require_windows_admin():
@@ -310,6 +364,7 @@ def windows_install(config, config_path):
         pythonw = python
     if "WindowsApps" in str(python):
         print("주의: Microsoft Store에서 설치한 파이썬은 자동 실행이 안 될 수 있어요. python.org 버전을 권장해요.")
+    windows_prepare_wake(config, config_path)
     arguments = f'"{Path(__file__).resolve()}" --config "{Path(config_path).resolve()}" pc'
     # 로그인 전에도 동작하도록 SYSTEM 계정으로, 시간 제한·배터리 조건 없이 실행한다.
     run_powershell(f"""
@@ -324,7 +379,7 @@ Get-NetFirewallRule -DisplayName '{TASK_NAME}' -ErrorAction SilentlyContinue | R
 New-NetFirewallRule -DisplayName '{TASK_NAME}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {int(config['port'])} | Out-Null
 Start-ScheduledTask -TaskName '{TASK_NAME}'
 """)
-    print("등록했어요. 이제 컴퓨터가 켜질 때마다 자동으로 실행돼요.")
+    print("자동 실행을 등록했어요. 이제 컴퓨터가 켜질 때마다 자동으로 실행돼요.")
     print(f"핸드폰에서 이 주소를 여세요 (같은 Wi-Fi): {access_link(config)}")
 
 
